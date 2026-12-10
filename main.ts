@@ -61,13 +61,13 @@ const CORE_EXIT: ExitPlan = {
 };
 
 const PACE_EXIT: ExitPlan = {
-  stopLoss: 0.08,
-  takeHalfAt: 0.2,
-  trailArmAt: 0.1,
-  trailGiveback: 0.07,
+  stopLoss: 0.07,
+  takeHalfAt: 0.18,
+  trailArmAt: 0.09,
+  trailGiveback: 0.06,
   creatorSoldExitSol: null,
-  maxHoldTrades: 30,
-  deadAfterSlots: 150,
+  maxHoldTrades: 24,
+  deadAfterSlots: 140,
 };
 
 const CORE = {
@@ -99,7 +99,7 @@ const PACE = {
   minBuyers: 4,
   maxSpanSlots: 25,
   maxSells: 3,
-  stakeSol: 0.05,
+  stakeSol: 0.04,
   capFraction: 0.5,
   maxConcurrentAhead: 1,
   maxConcurrentBehind: 5,
