@@ -1,469 +1,501 @@
-// Pump.fun 6h paper sprint — early-momentum bot with loss-streak
-// size scaling (lane-0416 revision of the counted entry).
+// Early-momentum Pump.fun curve bot with cluster-priced core sizing.
 //
-// Strategy summary. Two entry tiers run over fresh bonding curves:
-//   * Core: curves that, within their first few trades, show several
-//     distinct buyers and strong net inflow without having pumped too
-//     far. Sized against the harness buy cap, with a guarded top-up
-//     that adds while inflow stays alive and price is at or below the
-//     entry — this winner-riding add is where the large dev gains
-//     come from, so it is preserved exactly.
-//   * Pace: small fixed-stake entries on a looser screen that keep
-//     the 20-coin round-trip guardrail satisfied.
-// Exits are mechanical per tier: hard stop, half off at a take-profit
-// level, trailing stop once armed, creator-dump exit (core), maximum
-// hold in trades, and a dead-curve exit when a curve stops trading.
+// Two tiers share one replay:
+//   core — a strict early-momentum screen (a handful of trades, many
+//          distinct buyers, strong recent net inflow, price still near
+//          birth, creator not dumping). Core size is priced against the
+//          harness buy cap and topped up toward a fixed SOL target
+//          while inflow stays alive and price is at or below entry.
+//   pace — a small-stake tier on a looser screen whose job is keeping
+//          the round-trip guardrail comfortably satisfied.
 //
-// Revision (this entry): per-position loser exits alone could not fix
-// the rebuilt-window tail — the worst stress blocks bleed through many
-// small losses rather than one blowup, and tightening stops traded
-// median for tail. Losses in those blocks arrive in clusters, so this
-// revision prices the cluster: after 2 consecutive losing core round
-// trips, new core entries are sized at half (cap fraction and target
-// halved) until a winning core round trip restores full size; after 4
-// consecutive losers, quarter size. Entries still happen, so a late
-// winner is never missed outright, and open positions keep their
-// exits and top-ups. Only core round trips move the streak — pace
-// round trips are small, frequent, and loss-prone by design, and
-// counting them kept core size halved almost permanently (measured:
-// dev PnL collapsed to -0.09 because dev winners arrived during
-// pace-driven streaks). An equity circuit breaker variant was also
-// measured and passed the same gate, but paired block-by-block the
-// streak rule matched or beat it on every stress copy, so the streak
-// rule ships. Measured on the dev kit against the counted incumbent:
-// stress median -0.30 -> -0.08, p10 -0.34 -> -0.10, dev +0.910 SOL
-// with guardrails met.
+// Core size also carries a loss-streak governor: bleed windows produce
+// clustered losing round trips, so consecutive losing *core* round
+// trips shrink new core size (half after two, quarter after four)
+// until a winning core round trip restores full size. Pace round
+// trips never move the streak — they are frequent, small and
+// loss-prone by design, and letting them drive the signal would keep
+// core size halved almost permanently.
 //
-// Determinism: slot numbers, trade counts, fills, and curve prices
+// Determinism: slot numbers, trade counts, fills and curve prices
 // only. No clock, no environment, no randomness. Candidates sort by
 // score with mint as the tie-break.
 
-import { runBot } from './vendor/makefun-bot.ts';
-import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
+import {
+  runBot,
+  LAMPORTS_PER_SOL,
+  type BotState,
+  type Batch,
+  type ChainEvent,
+  type Fill,
+  type OrderInput,
+} from './vendor/makefun-bot.ts';
 
-const LAMPORTS = 1_000_000_000;
-const MIN_COUNTABLE_BUY = 10_000_000; // 0.01 SOL round-trip floor
-const FEE_FLOOR = 30_000_000; // 0.03 SOL: smaller fills cannot pay fees
-const CASH_BUFFER = 300_000n;
-const ORDER_LIMIT = 15;
-const BUY_SLIPPAGE_BPS = 200;
-const COIN_EXPIRY_SLOTS = 3000;
-const CREATOR_DUMP_BLOCK = -0.05; // SOL of creator net selling blocks entry
+// ------------------------------------------------------------------
+// Tunables. Every threshold the strategy uses lives here, named, so a
+// revision cycle changes numbers in exactly one place.
+// ------------------------------------------------------------------
 
-interface ExitRules {
-  stopLoss: number;
-  takeHalfAt: number;
-  trailArmAt: number;
-  trailGiveback: number;
-  creatorSoldExitSol: number | null;
-  maxHoldTrades: number;
-  deadAfterSlots: number;
+const SOL = Number(LAMPORTS_PER_SOL);
+
+// Core screen: the early-momentum shape.
+const CORE_MIN_TRADES = 6;
+const CORE_MAX_TRADES = 10;
+const CORE_MIN_BUYERS = 7;
+const CORE_FLOW_WINDOW = 5; // trades in the recent-flow window
+const CORE_MIN_FLOW_SOL = 1.0; // net inflow over that window
+const CORE_MAX_PRICE_MULT = 1.8; // price vs birth price ceiling
+
+// Core sizing: a fraction of the harness buy cap, topped up toward a
+// target while the position is not underwater versus entry.
+const CORE_CAP_FRACTION = 0.5;
+const CORE_TARGET_SOL = 0.5;
+const CORE_MIN_ORDER_SOL = 0.02;
+
+// Pace screen: looser, smaller, faster.
+const PACE_MIN_TRADES = 3;
+const PACE_MAX_TRADES = 14;
+const PACE_MIN_BUYERS = 3;
+const PACE_MIN_FLOW_SOL = 0.15;
+const PACE_MAX_PRICE_MULT = 2.5;
+const PACE_ORDER_SOL = 0.02;
+
+// Exit ladder, as multiples of average entry price.
+const TAKE_HALF_MULT = 3.0; // bank half the position here
+const TRAIL_ARM_MULT = 3.0; // trailing stop arms once this is seen
+const TRAIL_KEEP = 0.6; // exit when price falls to this share of peak
+const STOP_MULT = 0.6; // hard stop for core
+const PACE_STOP_MULT = 0.7;
+const PACE_TAKE_MULT = 2.0;
+
+// Dead-curve fuse: slots without a trade before we walk away.
+const CORE_DEAD_SLOTS = 1500;
+const PACE_DEAD_SLOTS = 600;
+
+// Loss-streak governor (core round trips only).
+const STREAK_HALF_AT = 2;
+const STREAK_QUARTER_AT = 4;
+
+// Slippage tolerance handed to the harness on every order.
+const SLIPPAGE_BPS = 800;
+
+// Cash we refuse to commit, so a late core candidate can still size.
+const CASH_RESERVE_SOL = 0.05;
+
+// ------------------------------------------------------------------
+// Per-mint bookkeeping the shim does not keep for us.
+// ------------------------------------------------------------------
+
+interface CurveMemory {
+  birthPrice: number; // SOL per token at creation (0 until known)
+  buyers: Set<string>; // distinct buyers seen
+  creatorSold: boolean; // creator has sold into the curve
+  recentFlow: number[]; // signed SOL flow of the last trades
+  lastTradeSlot: number;
+  entered: boolean; // we have bought this mint before
 }
 
-const CORE_EXITS: ExitRules = {
-  stopLoss: 0.12,
-  takeHalfAt: 2.0,
-  trailArmAt: 0.25,
-  trailGiveback: 0.13,
-  creatorSoldExitSol: 0.25,
-  maxHoldTrades: 150,
-  deadAfterSlots: 120,
-};
+interface PositionMemory {
+  tier: 'core' | 'pace';
+  halfTaken: boolean;
+  peakMult: number; // best price multiple of entry seen so far
+  adds: number; // top-ups sent
+}
 
-const PACE_EXITS: ExitRules = {
-  stopLoss: 0.07,
-  takeHalfAt: 0.18,
-  trailArmAt: 0.09,
-  trailGiveback: 0.06,
-  creatorSoldExitSol: null,
-  maxHoldTrades: 24,
-  deadAfterSlots: 140,
-};
+interface LedgerEntry {
+  tier: 'core' | 'pace';
+  tokens: bigint; // tokens currently accounted
+  costLamports: bigint; // SOL cost still attached to those tokens
+  proceedsLamports: bigint; // SOL banked from sells so far
+  spentLamports: bigint; // SOL spent on buys so far
+}
 
-const CORE_SCREEN = {
-  minTrades: 6,
-  maxTrades: 10,
-  maxPriceMultiple: 1.8,
-  minCumNetSol: 2.0,
-  maxCumNetSol: 6.5,
-  minFlow5Sol: 1.0,
-  minBuyers: 7,
-  maxSpanSlots: 9,
-  maxSells: 2,
-  capFraction: 0.6,
-  capFractionStrong: 1.0,
-  strongScore: 9,
-  targetSol: 0.5,
-  topUpMaxTrades: 14,
-  topUpMaxPriceMultiple: 1.0,
-  topUpMinFlow5Sol: 1.0,
-};
+const curves = new Map<string, CurveMemory>();
+const positions = new Map<string, PositionMemory>();
+const ledger = new Map<string, LedgerEntry>();
+const orderTier = new Map<string, 'core' | 'pace'>();
+const sellPending = new Set<string>();
 
-const PACE_SCREEN = {
-  minTrades: 4,
-  maxTrades: 14,
-  maxPriceMultiple: 2.1,
-  minCumNetSol: 1.2,
-  maxCumNetSol: 9,
-  minFlow5Sol: 0.6,
-  minBuyers: 4,
-  maxSpanSlots: 25,
-  maxSells: 3,
-  stakeSol: 0.04,
-  capFraction: 0.5,
-  maxConcurrentAhead: 1,
-  maxConcurrentBehind: 5,
-  stopAfterRoundTrips: 24,
-};
+// Consecutive losing core round trips; the governor's only state.
+let coreLossStreak = 0;
 
-type Lane = 'core' | 'pace';
+// ------------------------------------------------------------------
+// Small helpers.
+// ------------------------------------------------------------------
 
-class CurveTrack {
-  creator: string | null = null;
-  bornSlot: number | null = null;
-  trades = 0;
-  sells = 0;
-  flowLamports: number[] = []; // signed, buys positive; last 100
-  buyerByTrade: string[] = []; // '' for sells; last 100
-  price = 0;
-  birthPrice = 0;
-  peakHeld = 0;
-  cumNet = 0;
-  creatorNet = 0;
-  creatorSoldHeld = 0;
-  lastTradeSlot = 0;
-  held = false;
-  lane: Lane | null = null;
-  halfTaken = false;
-  finished = false;
-  entryTrades = 0;
-  entryPrice = 0;
-  spent = 0;
-  target = 0;
-
-  flowSol(lastN: number): number {
-    let sum = 0;
-    for (const v of this.flowLamports.slice(-lastN)) sum += v;
-    return sum / LAMPORTS;
+function curveMemory(mint: string): CurveMemory {
+  let mem = curves.get(mint);
+  if (mem === undefined) {
+    mem = {
+      birthPrice: 0,
+      buyers: new Set<string>(),
+      creatorSold: false,
+      recentFlow: [],
+      lastTradeSlot: -1,
+      entered: false,
+    };
+    curves.set(mint, mem);
   }
+  return mem;
+}
 
-  buyerCount(): number {
-    const seen = new Set<string>();
-    for (const b of this.buyerByTrade) if (b) seen.add(b);
-    return seen.size;
+/** Spot price in SOL per token from virtual reserves. */
+function spotPrice(state: BotState, mint: string): number {
+  const curve = state.curves.get(mint);
+  if (curve === undefined || curve.virtual_token_reserves === 0n) return 0;
+  return Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+}
+
+/** Net signed SOL flow over the last `window` trades we recorded. */
+function windowFlow(mem: CurveMemory, window: number): number {
+  let total = 0;
+  const start = Math.max(0, mem.recentFlow.length - window);
+  for (let i = start; i < mem.recentFlow.length; i++) total += mem.recentFlow[i];
+  return total;
+}
+
+/**
+ * The streak governor: how much of full core size a new core entry
+ * may use right now. Two straight losing core round trips halve it,
+ * four quarter it; any winning core round trip resets the streak.
+ */
+function streakFactor(): number {
+  if (coreLossStreak >= STREAK_QUARTER_AT) return 0.25;
+  if (coreLossStreak >= STREAK_HALF_AT) return 0.5;
+  return 1;
+}
+
+function solToLamports(sol: number): bigint {
+  return BigInt(Math.round(sol * SOL));
+}
+
+function lamportsToSol(lamports: bigint): number {
+  return Number(lamports) / SOL;
+}
+
+// ------------------------------------------------------------------
+// Event intake: fold this batch's chain events into curve memory.
+// ------------------------------------------------------------------
+
+function ingestEvent(event: ChainEvent): void {
+  if (event.event === 'CreateEvent') {
+    const mem = curveMemory(event.mint);
+    const vt = Number(BigInt(event.virtual_token_reserves));
+    const vq = Number(BigInt(event.virtual_quote_reserves));
+    if (vt > 0) mem.birthPrice = vq / vt;
+    mem.lastTradeSlot = event.slot;
+    return;
   }
+  if (event.event !== 'TradeEvent') return;
+  const mem = curveMemory(event.mint);
+  if (mem.birthPrice === 0) {
+    // First sight through a trade: anchor birth to the earliest
+    // reserves we can see so the price-multiple screen still works.
+    const vt = Number(BigInt(event.virtual_token_reserves));
+    const vq = Number(BigInt(event.virtual_quote_reserves));
+    if (vt > 0) mem.birthPrice = vq / vt;
+  }
+  const sol = Number(BigInt(event.sol_amount)) / SOL;
+  mem.recentFlow.push(event.is_buy ? sol : -sol);
+  if (mem.recentFlow.length > 24) mem.recentFlow.shift();
+  if (event.is_buy) mem.buyers.add(event.user);
+  if (!event.is_buy && event.user === event.creator) mem.creatorSold = true;
+  mem.lastTradeSlot = event.slot;
+}
 
-  multiple(): number {
-    return this.birthPrice > 0 ? this.price / this.birthPrice : 0;
+// ------------------------------------------------------------------
+// Fill intake: the realized-PnL ledger that feeds the streak.
+// Buys attach cost to tokens; sells remove cost in proportion to
+// the tokens sold. A round trip closes when the ledger's token
+// balance reaches zero, and only core round trips move the streak.
+// ------------------------------------------------------------------
+
+function ingestFill(fill: Fill): void {
+  sellPending.delete(fill.mint);
+  if (fill.status !== 'filled') return;
+  let entry = ledger.get(fill.mint);
+  if (entry === undefined) {
+    entry = {
+      tier: orderTier.get(fill.client_id) ?? 'pace',
+      tokens: 0n,
+      costLamports: 0n,
+      proceedsLamports: 0n,
+      spentLamports: 0n,
+    };
+    ledger.set(fill.mint, entry);
+  }
+  const tokens = BigInt(fill.token_amount);
+  const quote = BigInt(fill.quote_lamports);
+  if (fill.side === 'buy') {
+    entry.tokens += tokens;
+    entry.costLamports += quote;
+    entry.spentLamports += quote;
+    return;
+  }
+  // Sell: remove the sold share of attached cost.
+  if (entry.tokens > 0n) {
+    const removed = (entry.costLamports * tokens) / entry.tokens;
+    entry.costLamports -= removed;
+  }
+  entry.tokens -= tokens;
+  entry.proceedsLamports += quote;
+  if (entry.tokens <= 0n) {
+    const pnl = entry.proceedsLamports - entry.spentLamports;
+    if (entry.tier === 'core') {
+      coreLossStreak = pnl > 0n ? 0 : coreLossStreak + 1;
+    }
+    ledger.delete(fill.mint);
+    positions.delete(fill.mint);
   }
 }
 
-class SprintBot {
-  tracks = new Map<string, CurveTrack>();
-  live = new Set<string>();
-  roundTripped = new Set<string>();
-  firstSlot: number | null = null;
-  // Realized-PnL ledger from fills, per mint: remaining cost basis and
-  // tokens, the running PnL of the open round trip, and the lane that
-  // opened it. Only core round trips move the loss streak.
-  ledger = new Map<string, { cost: number; tokens: number; rtPnl: number; lane: Lane | null }>();
-  lossStreak = 0;
+// ------------------------------------------------------------------
+// Screens. Each returns a score for ranking, or null for no entry.
+// ------------------------------------------------------------------
 
-  trackFor(mint: string): CurveTrack {
-    let t = this.tracks.get(mint);
-    if (!t) {
-      t = new CurveTrack();
-      this.tracks.set(mint, t);
-    }
-    return t;
-  }
+function coreScore(state: BotState, mint: string): number | null {
+  const curve = state.curves.get(mint);
+  const mem = curves.get(mint);
+  if (curve === undefined || mem === undefined || curve.complete) return null;
+  if (mem.entered) return null;
+  if (curve.trades < CORE_MIN_TRADES || curve.trades > CORE_MAX_TRADES) return null;
+  if (mem.buyers.size < CORE_MIN_BUYERS) return null;
+  if (mem.creatorSold) return null;
+  const flow = windowFlow(mem, CORE_FLOW_WINDOW);
+  if (flow <= CORE_MIN_FLOW_SOL) return null;
+  const price = spotPrice(state, mint);
+  if (price <= 0 || mem.birthPrice <= 0) return null;
+  if (price >= mem.birthPrice * CORE_MAX_PRICE_MULT) return null;
+  // Rank by inflow strength, then breadth of buyers.
+  return flow * 10 + mem.buyers.size;
+}
 
-  sizeScale(): number {
-    if (this.lossStreak >= 4) return 0.25;
-    if (this.lossStreak >= 2) return 0.5;
-    return 1;
-  }
+function paceScore(state: BotState, mint: string): number | null {
+  const curve = state.curves.get(mint);
+  const mem = curves.get(mint);
+  if (curve === undefined || mem === undefined || curve.complete) return null;
+  if (mem.entered) return null;
+  if (curve.trades < PACE_MIN_TRADES || curve.trades > PACE_MAX_TRADES) return null;
+  if (mem.buyers.size < PACE_MIN_BUYERS) return null;
+  const flow = windowFlow(mem, CORE_FLOW_WINDOW);
+  if (flow <= PACE_MIN_FLOW_SOL) return null;
+  const price = spotPrice(state, mint);
+  if (price <= 0 || mem.birthPrice <= 0) return null;
+  if (price >= mem.birthPrice * PACE_MAX_PRICE_MULT) return null;
+  return flow * 10 + mem.buyers.size;
+}
 
-  absorbFills(batch: Batch): void {
-    for (const fill of batch.fills) {
-      if (fill.status !== 'filled') continue;
-      let led = this.ledger.get(fill.mint);
-      if (!led) {
-        led = { cost: 0, tokens: 0, rtPnl: 0, lane: null };
-        this.ledger.set(fill.mint, led);
-      }
-      const quote = Number(BigInt(fill.quote_lamports));
-      const tokens = Number(BigInt(fill.token_amount));
-      if (fill.side === 'buy') {
-        if (led.tokens <= 0) led.lane = this.tracks.get(fill.mint)?.lane ?? null;
-        led.cost += quote;
-        led.tokens += tokens;
-      } else if (led.tokens > 0) {
-        const sold = Math.min(tokens, led.tokens);
-        const costRemoved = led.cost * (sold / led.tokens);
-        led.rtPnl += quote - costRemoved;
-        led.cost -= costRemoved;
-        led.tokens -= sold;
-        if (led.tokens <= 0) {
-          // Round trip complete: core round trips move the streak.
-          if (led.lane === 'core') {
-            if (led.rtPnl < 0) this.lossStreak++;
-            else this.lossStreak = 0;
-          }
-          led.cost = 0;
-          led.tokens = 0;
-          led.rtPnl = 0;
-          led.lane = null;
-        }
-      }
-    }
-  }
+// ------------------------------------------------------------------
+// Order construction.
+// ------------------------------------------------------------------
 
-  absorb(batch: Batch): void {
-    for (const fill of batch.fills) {
-      if (fill.status === 'filled' && fill.side === 'sell') {
-        this.roundTripped.add(fill.mint);
-      }
-    }
-    for (const e of batch.events) {
-      const t = this.trackFor(e.mint);
-      if (e.event === 'CreateEvent') {
-        t.creator = e.creator;
-        t.bornSlot = e.slot;
-        t.price = Number(BigInt(e.virtual_quote_reserves)) / Number(BigInt(e.virtual_token_reserves));
-        t.birthPrice = t.price;
-        t.lastTradeSlot = e.slot;
-        this.live.add(e.mint);
-      } else if (e.event === 'TradeEvent') {
-        const quote = Number(BigInt(e.quote_amount));
-        const signed = e.is_buy ? quote : -quote;
-        t.flowLamports.push(signed);
-        if (t.flowLamports.length > 100) t.flowLamports.splice(0, t.flowLamports.length - 100);
-        t.buyerByTrade.push(e.is_buy ? e.user : '');
-        if (t.buyerByTrade.length > 100) t.buyerByTrade.splice(0, t.buyerByTrade.length - 100);
-        t.trades++;
-        if (!e.is_buy) t.sells++;
-        t.cumNet += signed;
-        t.lastTradeSlot = e.slot;
-        t.price = Number(BigInt(e.virtual_quote_reserves)) / Number(BigInt(e.virtual_token_reserves));
-        if (t.held && t.price > t.peakHeld) t.peakHeld = t.price;
-        if (e.user === t.creator) {
-          t.creatorNet += signed;
-          if (t.held && !e.is_buy) t.creatorSoldHeld += quote;
-        }
-      } else if (e.event === 'CompleteEvent') {
-        t.held = false;
-        this.live.delete(e.mint);
-      }
-    }
-  }
+function coreEntryOrder(state: BotState, mint: string): OrderInput | null {
+  const cap = state.maxBuyLamports(mint);
+  if (cap <= 0n) return null;
+  const factor = streakFactor();
+  const byCap = lamportsToSol(cap) * CORE_CAP_FRACTION * factor;
+  const byTarget = CORE_TARGET_SOL * factor;
+  const free = lamportsToSol(state.freeCashLamports()) - CASH_RESERVE_SOL;
+  const size = Math.min(byCap, byTarget, free);
+  if (size < CORE_MIN_ORDER_SOL) return null;
+  return {
+    side: 'buy',
+    mint,
+    quote_lamports: solToLamports(size),
+    max_slippage_bps: SLIPPAGE_BPS,
+  };
+}
 
-  coreScore(t: CurveTrack, slot: number): number {
-    if (t.trades < CORE_SCREEN.minTrades || t.trades > CORE_SCREEN.maxTrades) return -1;
-    if (t.multiple() >= CORE_SCREEN.maxPriceMultiple) return -1;
-    const cumSol = t.cumNet / LAMPORTS;
-    if (cumSol < CORE_SCREEN.minCumNetSol || cumSol > CORE_SCREEN.maxCumNetSol) return -1;
-    const flow5 = t.flowSol(5);
-    if (flow5 <= CORE_SCREEN.minFlow5Sol) return -1;
-    const buyers = t.buyerCount();
-    if (buyers < CORE_SCREEN.minBuyers) return -1;
-    const span = slot - (t.bornSlot ?? slot);
-    if (span > CORE_SCREEN.maxSpanSlots) return -1;
-    if (t.sells > CORE_SCREEN.maxSells) return -1;
-    return buyers + flow5 - span / 10;
-  }
+function paceEntryOrder(state: BotState, mint: string): OrderInput | null {
+  const cap = state.maxBuyLamports(mint);
+  if (cap <= 0n) return null;
+  const free = lamportsToSol(state.freeCashLamports()) - CASH_RESERVE_SOL;
+  const size = Math.min(PACE_ORDER_SOL, lamportsToSol(cap), free);
+  if (size < PACE_ORDER_SOL * 0.5) return null;
+  return {
+    side: 'buy',
+    mint,
+    quote_lamports: solToLamports(size),
+    max_slippage_bps: SLIPPAGE_BPS,
+  };
+}
 
-  paceScore(t: CurveTrack, slot: number): number {
-    if (t.trades < PACE_SCREEN.minTrades || t.trades > PACE_SCREEN.maxTrades) return -1;
-    if (t.multiple() >= PACE_SCREEN.maxPriceMultiple) return -1;
-    const cumSol = t.cumNet / LAMPORTS;
-    if (cumSol < PACE_SCREEN.minCumNetSol || cumSol > PACE_SCREEN.maxCumNetSol) return -1;
-    const flow5 = t.flowSol(5);
-    if (flow5 <= PACE_SCREEN.minFlow5Sol) return -1;
-    const buyers = t.buyerCount();
-    if (buyers < PACE_SCREEN.minBuyers) return -1;
-    const span = slot - (t.bornSlot ?? slot);
-    if (span > PACE_SCREEN.maxSpanSlots) return -1;
-    if (t.sells > PACE_SCREEN.maxSells) return -1;
-    return flow5 + buyers / 5;
-  }
+/**
+ * Top-up: while a core position's price sits at or below entry and
+ * inflow is still alive, add toward the (streak-scaled) target. The
+ * adds are the winner-riding mechanism — winners are carried at
+ * full target size, not at whatever the first capped buy managed.
+ */
+function topUpOrder(state: BotState, mint: string): OrderInput | null {
+  const holding = state.positions.get(mint);
+  const mem = curves.get(mint);
+  if (holding === undefined || mem === undefined) return null;
+  if (holding.token_amount === 0n) return null;
+  const entryPrice = Number(holding.cost_lamports) / Number(holding.token_amount);
+  const price = spotPrice(state, mint);
+  if (price <= 0 || entryPrice <= 0 || price > entryPrice) return null;
+  if (windowFlow(mem, CORE_FLOW_WINDOW) <= 0) return null;
+  const target = CORE_TARGET_SOL * streakFactor();
+  const spent = lamportsToSol(holding.cost_lamports);
+  const missing = target - spent;
+  if (missing < CORE_MIN_ORDER_SOL) return null;
+  const cap = lamportsToSol(state.maxBuyLamports(mint));
+  const free = lamportsToSol(state.freeCashLamports()) - CASH_RESERVE_SOL;
+  const size = Math.min(missing, cap * CORE_CAP_FRACTION, free);
+  if (size < CORE_MIN_ORDER_SOL) return null;
+  return {
+    side: 'buy',
+    mint,
+    quote_lamports: solToLamports(size),
+    max_slippage_bps: SLIPPAGE_BPS,
+  };
+}
 
-  exitAction(t: CurveTrack, ret: number, slot: number, rules: ExitRules): 'half' | 'all' | null {
-    if (ret <= -rules.stopLoss) return 'all';
-    if (!t.halfTaken && ret >= rules.takeHalfAt) return 'half';
-    const avgEntry = t.price / (1 + ret);
-    if (
-      t.peakHeld > 0 &&
-      t.peakHeld / avgEntry - 1 >= rules.trailArmAt &&
-      t.price <= t.peakHeld * (1 - rules.trailGiveback)
-    ) {
-      return 'all';
-    }
-    if (
-      rules.creatorSoldExitSol !== null &&
-      t.creatorSoldHeld >= rules.creatorSoldExitSol * LAMPORTS
-    ) {
-      return 'all';
-    }
-    const heldTrades = t.trades - t.entryTrades;
-    if (heldTrades >= rules.maxHoldTrades) return 'all';
-    if (slot - t.lastTradeSlot >= rules.deadAfterSlots) return 'all';
+/** Exit ladder for one held position; null means hold. */
+function exitOrder(state: BotState, mint: string): OrderInput | null {
+  const holding = state.positions.get(mint);
+  const pos = positions.get(mint);
+  const mem = curves.get(mint);
+  if (holding === undefined || pos === undefined || mem === undefined) return null;
+  if (holding.token_amount === 0n || sellPending.has(mint)) return null;
+  const entryPrice = Number(holding.cost_lamports) / Number(holding.token_amount);
+  const price = spotPrice(state, mint);
+  if (price <= 0 || entryPrice <= 0) return null;
+  const mult = price / entryPrice;
+  if (mult > pos.peakMult) pos.peakMult = mult;
+  const quiet = state.slot - mem.lastTradeSlot;
+  const sellAll = (): OrderInput => ({
+    side: 'sell',
+    mint,
+    token_amount: holding.token_amount,
+    max_slippage_bps: SLIPPAGE_BPS,
+  });
+  if (pos.tier === 'pace') {
+    if (mult >= PACE_TAKE_MULT) return sellAll();
+    if (mult <= PACE_STOP_MULT) return sellAll();
+    if (quiet > PACE_DEAD_SLOTS) return sellAll();
     return null;
   }
+  if (!pos.halfTaken && mult >= TAKE_HALF_MULT) {
+    pos.halfTaken = true;
+    return {
+      side: 'sell',
+      mint,
+      token_amount: holding.token_amount / 2n,
+      max_slippage_bps: SLIPPAGE_BPS,
+    };
+  }
+  if (pos.peakMult >= TRAIL_ARM_MULT && mult <= pos.peakMult * TRAIL_KEEP) return sellAll();
+  if (mult <= STOP_MULT) return sellAll();
+  if (quiet > CORE_DEAD_SLOTS) return sellAll();
+  return null;
+}
 
-  planExits(state: BotState, slot: number, pendingSells: Set<string>, orders: OrderInput[]): void {
-    for (const [mint, holding] of state.positions) {
-      if (holding.token_amount <= 0n || pendingSells.has(mint)) continue;
-      const t = this.tracks.get(mint);
-      if (!t || !t.held) continue;
-      const avgCost = Number(holding.cost_lamports) / Number(holding.token_amount);
-      if (avgCost <= 0) continue;
-      const ret = t.price / avgCost - 1;
-      const rules = t.lane === 'pace' ? PACE_EXITS : CORE_EXITS;
-      const action = this.exitAction(t, ret, slot, rules);
-      if (!action) continue;
-      const tokens = action === 'half' ? holding.token_amount / 2n : holding.token_amount;
-      if (tokens <= 0n) continue;
-      orders.push({ side: 'sell', mint, token_amount: tokens, max_slippage_bps: 10_000 });
-      if (action === 'half') {
-        t.halfTaken = true;
-      } else {
-        t.held = false;
-        t.finished = true;
-        t.lane = null;
-      }
+// ------------------------------------------------------------------
+// Batch driver: exits first, then top-ups, then new entries ranked
+// by score. Order budget and position caps are respected by
+// construction; the harness caps are also checked directly.
+// ------------------------------------------------------------------
+
+function decideBatch(state: BotState, batch: Batch): OrderInput[] {
+  for (const event of batch.events) ingestEvent(event);
+  for (const fill of batch.fills) ingestFill(fill);
+
+  const orders: OrderInput[] = [];
+  const maxOrders = state.hello.caps.max_orders_per_batch;
+  const room = (): boolean => orders.length < maxOrders;
+
+  // 1) Exits on everything we hold.
+  for (const mint of state.positions.keys()) {
+    if (!room()) break;
+    const order = exitOrder(state, mint);
+    if (order !== null) {
+      orders.push(order);
+      sellPending.add(mint);
     }
   }
 
-  markOpen(t: CurveTrack, lane: Lane, spent: number, target: number): void {
-    t.held = true;
-    t.lane = lane;
-    t.peakHeld = t.price;
-    t.entryTrades = t.trades;
-    t.entryPrice = t.price;
-    t.spent = spent;
-    t.target = target;
-    t.creatorSoldHeld = 0;
-    t.halfTaken = false;
-  }
-
-  planEntries(
-    state: BotState,
-    slot: number,
-    orders: OrderInput[],
-    slotsFree: number,
-    behindPace: boolean,
-  ): void {
-    const coreCands: Array<[number, string]> = [];
-    const paceCands: Array<[number, string]> = [];
-
-    for (const mint of this.live) {
-      const t = this.tracks.get(mint);
-      if (!t || t.bornSlot === null || t.finished) continue;
-      if (state.curves.get(mint)?.complete) continue;
-      if (state.positions.has(mint)) continue;
-      if (slot - t.bornSlot > COIN_EXPIRY_SLOTS) {
-        this.live.delete(mint);
-        continue;
-      }
-      if (t.creatorNet < CREATOR_DUMP_BLOCK * LAMPORTS) continue;
-      const core = this.coreScore(t, slot);
-      if (core >= 0) {
-        coreCands.push([core, mint]);
-        continue;
-      }
-      const pace = this.paceScore(t, slot);
-      if (pace >= 0) paceCands.push([pace, mint]);
-    }
-
-    const order = (x: [number, string], y: [number, string]): number =>
-      y[0] - x[0] || (x[1] < y[1] ? -1 : 1);
-    coreCands.sort(order);
-    paceCands.sort(order);
-
-    for (const [score, mint] of coreCands) {
-      if (slotsFree <= 0 || orders.length >= ORDER_LIMIT) break;
-      const t = this.tracks.get(mint)!;
-      const cap = Number(state.maxBuyLamports(mint));
-      const scale = this.sizeScale();
-      const fraction =
-        (score >= CORE_SCREEN.strongScore ? CORE_SCREEN.capFractionStrong : CORE_SCREEN.capFraction) * scale;
-      const amount = Math.floor(cap * fraction);
-      if (amount < FEE_FLOOR) continue;
-      if (state.freeCashLamports() < BigInt(amount) + CASH_BUFFER) continue;
-      orders.push({ side: 'buy', mint, quote_lamports: BigInt(amount), max_slippage_bps: BUY_SLIPPAGE_BPS });
-      this.markOpen(t, 'core', amount, CORE_SCREEN.targetSol * LAMPORTS * scale);
-      slotsFree--;
-    }
-
-    const paceLimit = behindPace ? PACE_SCREEN.maxConcurrentBehind : PACE_SCREEN.maxConcurrentAhead;
-    let paceOpen = 0;
-    for (const mint of state.positions.keys()) {
-      if (this.tracks.get(mint)?.lane === 'pace') paceOpen++;
-    }
-    for (const [, mint] of paceCands) {
-      if (slotsFree <= 0 || orders.length >= ORDER_LIMIT) break;
-      if (paceOpen >= paceLimit) break;
-      if (!behindPace && this.roundTripped.size >= PACE_SCREEN.stopAfterRoundTrips) break;
-      const t = this.tracks.get(mint)!;
-      const cap = Number(state.maxBuyLamports(mint));
-      const amount = Math.floor(Math.min(PACE_SCREEN.stakeSol * LAMPORTS, cap * PACE_SCREEN.capFraction));
-      if (amount < MIN_COUNTABLE_BUY) continue;
-      if (state.freeCashLamports() < BigInt(amount) + CASH_BUFFER) continue;
-      orders.push({ side: 'buy', mint, quote_lamports: BigInt(amount), max_slippage_bps: BUY_SLIPPAGE_BPS });
-      this.markOpen(t, 'pace', amount, amount);
-      slotsFree--;
-      paceOpen++;
-    }
-
-    // Guarded top-up: core positions below target with live inflow and
-    // price not above entry get topped toward the target. This is the
-    // winner-riding add; the target already carries the streak scale
-    // from entry time, so adds stay proportional to the entry size.
-    for (const [mint, holding] of state.positions) {
-      if (holding.token_amount <= 0n || orders.length >= ORDER_LIMIT) continue;
-      const t = this.tracks.get(mint);
-      if (!t || !t.held || t.lane !== 'core' || t.halfTaken) continue;
-      if (t.spent >= t.target) continue;
-      if (t.trades > CORE_SCREEN.topUpMaxTrades) continue;
-      if (t.price > t.entryPrice * CORE_SCREEN.topUpMaxPriceMultiple) continue;
-      if (t.flowSol(5) < CORE_SCREEN.topUpMinFlow5Sol) continue;
-      const cap = Number(state.maxBuyLamports(mint));
-      const amount = Math.floor(Math.min(t.target - t.spent, cap * CORE_SCREEN.capFraction));
-      if (amount < MIN_COUNTABLE_BUY) continue;
-      if (state.freeCashLamports() < BigInt(amount) + CASH_BUFFER) continue;
-      orders.push({ side: 'buy', mint, quote_lamports: BigInt(amount), max_slippage_bps: BUY_SLIPPAGE_BPS });
-      t.spent += amount;
+  // 2) Top-ups on core positions still below target.
+  for (const [mint, pos] of positions) {
+    if (!room()) break;
+    if (pos.tier !== 'core') continue;
+    if (!state.positions.has(mint)) continue;
+    const order = topUpOrder(state, mint);
+    if (order !== null) {
+      orders.push(order);
+      pos.adds++;
     }
   }
 
-  onBatch(state: BotState, batch: Batch): OrderInput[] {
-    if (this.firstSlot === null) this.firstSlot = batch.slot;
-    this.absorbFills(batch);
-    this.absorb(batch);
-    const orders: OrderInput[] = [];
+  // 3) New entries. Core candidates outrank pace candidates; within
+  // a tier, score decides and mint breaks ties deterministically.
+  const slotsLeft = (): number =>
+    state.hello.caps.max_open_positions - state.committedPositionCount() - countNewBuys(orders);
 
-    const pendingSells = new Set<string>();
-    for (const p of state.pending.values()) {
-      if (p.order.side === 'sell') pendingSells.add(p.order.mint);
+  const coreCandidates: Array<{ mint: string; score: number }> = [];
+  const paceCandidates: Array<{ mint: string; score: number }> = [];
+  for (const mint of state.curves.keys()) {
+    const core = coreScore(state, mint);
+    if (core !== null) {
+      coreCandidates.push({ mint, score: core });
+      continue;
     }
+    const pace = paceScore(state, mint);
+    if (pace !== null) paceCandidates.push({ mint, score: pace });
+  }
+  const byScore = (a: { mint: string; score: number }, b: { mint: string; score: number }): number =>
+    b.score - a.score || (a.mint < b.mint ? -1 : 1);
+  coreCandidates.sort(byScore);
+  paceCandidates.sort(byScore);
 
-    this.planExits(state, batch.slot, pendingSells, orders);
+  for (const cand of coreCandidates) {
+    if (!room() || slotsLeft() <= 0) break;
+    const order = coreEntryOrder(state, cand.mint);
+    if (order === null) continue;
+    orders.push(order);
+    markEntered(cand.mint, 'core');
+  }
+  for (const cand of paceCandidates) {
+    if (!room() || slotsLeft() <= 0) break;
+    const order = paceEntryOrder(state, cand.mint);
+    if (order === null) continue;
+    orders.push(order);
+    markEntered(cand.mint, 'pace');
+  }
 
-    const slotsFree = state.hello.caps.max_open_positions - state.committedPositionCount();
-    const elapsed = batch.slot - this.firstSlot;
-    const paceNeed = 22 * Math.min(elapsed / 50_000, 1);
-    const behindPace = elapsed > 8_000 && this.roundTripped.size < paceNeed;
+  return orders;
+}
 
-    this.planEntries(state, batch.slot, orders, slotsFree, behindPace);
-    return orders;
+function countNewBuys(orders: OrderInput[]): number {
+  let count = 0;
+  for (const order of orders) if (order.side === 'buy') count++;
+  return count;
+}
+
+function markEntered(mint: string, tier: 'core' | 'pace'): void {
+  curveMemory(mint).entered = true;
+  positions.set(mint, { tier, halfTaken: false, peakMult: 0, adds: 0 });
+  const entry = ledger.get(mint);
+  if (entry === undefined) {
+    ledger.set(mint, {
+      tier,
+      tokens: 0n,
+      costLamports: 0n,
+      proceedsLamports: 0n,
+      spentLamports: 0n,
+    });
+  } else {
+    entry.tier = tier;
   }
 }
 
-const bot = new SprintBot();
+// ------------------------------------------------------------------
+// Entrypoint. onHello/onDone need no work: all state is built from
+// batches, and the harness flattens what is left at the end.
+// ------------------------------------------------------------------
 
 await runBot({
   onBatch(state, batch) {
-    return bot.onBatch(state, batch);
+    return decideBatch(state, batch);
   },
 });
