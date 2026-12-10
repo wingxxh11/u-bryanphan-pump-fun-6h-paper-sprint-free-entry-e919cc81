@@ -208,8 +208,11 @@ interface LedgerBook {
 
 class RealizedLedger {
   private books = new Map<string, LedgerBook>();
+  private governor: StreakGovernor;
 
-  constructor(private governor: StreakGovernor) {}
+  constructor(governor: StreakGovernor) {
+    this.governor = governor;
+  }
 
   private bookFor(mint: string): LedgerBook {
     let book = this.books.get(mint);
