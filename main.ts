@@ -33,7 +33,7 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 
 const LAMPORTS_PER_SOL = 1_000_000_000;
 const ROUND_TRIP_FLOOR = 10_000_000; // 0.01 SOL: a buy below this cannot count
-const FEE_AWARE_MIN = 70_000_000; // 0.07 SOL: below this, fees eat the edge
+const FEE_AWARE_MIN = 30_000_000; // 0.03 SOL: below this, fees eat the edge
 const CASH_RESERVE = 300_000n;
 const ORDER_BUDGET = 15; // harness allows 16 orders per batch; keep one spare
 const SLIPPAGE_BPS = 200;
@@ -51,41 +51,41 @@ interface ExitPlan {
 }
 
 const CORE_EXIT: ExitPlan = {
-  stopLoss: 0.10,
-  takeHalfAt: 1.8,
-  trailArmAt: 0.22,
-  trailGiveback: 0.12,
-  creatorSoldExitSol: 0.2,
-  maxHoldTrades: 130,
-  deadAfterSlots: 180,
+  stopLoss: 0.12,
+  takeHalfAt: 2.0,
+  trailArmAt: 0.25,
+  trailGiveback: 0.15,
+  creatorSoldExitSol: 0.25,
+  maxHoldTrades: 150,
+  deadAfterSlots: 200,
 };
 
 const PACE_EXIT: ExitPlan = {
-  stopLoss: 0.07,
-  takeHalfAt: 0.18,
-  trailArmAt: 0.09,
-  trailGiveback: 0.06,
+  stopLoss: 0.08,
+  takeHalfAt: 0.2,
+  trailArmAt: 0.1,
+  trailGiveback: 0.07,
   creatorSoldExitSol: null,
-  maxHoldTrades: 28,
-  deadAfterSlots: 140,
+  maxHoldTrades: 30,
+  deadAfterSlots: 150,
 };
 
 const CORE = {
   minTrades: 6,
   maxTrades: 10,
-  maxPriceMultiple: 1.7,
-  minCumNetSol: 2.2,
+  maxPriceMultiple: 1.8,
+  minCumNetSol: 2.0,
   maxCumNetSol: 6.5,
-  minFlow5Sol: 1.1,
+  minFlow5Sol: 1.0,
   minBuyers: 7,
   maxSpanSlots: 9,
   maxSells: 2,
-  capFraction: 0.65,
+  capFraction: 0.6,
   capFractionStrong: 1.0,
   strongScore: 9,
-  targetSol: 0.45,
-  topUpMaxTrades: 13,
-  topUpMaxPriceMultiple: 0.98,
+  targetSol: 0.5,
+  topUpMaxTrades: 14,
+  topUpMaxPriceMultiple: 1.0,
   topUpMinFlow5Sol: 1.0,
 };
 
@@ -99,7 +99,7 @@ const PACE = {
   minBuyers: 4,
   maxSpanSlots: 25,
   maxSells: 3,
-  stakeSol: 0.04,
+  stakeSol: 0.05,
   capFraction: 0.5,
   maxConcurrentAhead: 1,
   maxConcurrentBehind: 5,
