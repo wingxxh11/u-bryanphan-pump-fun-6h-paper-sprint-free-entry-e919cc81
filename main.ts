@@ -1,5 +1,5 @@
-// Pump.fun 6h paper sprint — early-momentum bot with an equity
-// circuit breaker (lane-0416 revision of the counted entry).
+// Pump.fun 6h paper sprint — early-momentum bot with loss-streak
+// size scaling (lane-0416 revision of the counted entry).
 //
 // Strategy summary. Two entry tiers run over fresh bonding curves:
 //   * Core: curves that, within their first few trades, show several
@@ -17,15 +17,22 @@
 // Revision (this entry): per-position loser exits alone could not fix
 // the rebuilt-window tail — the worst stress blocks bleed through many
 // small losses rather than one blowup, and tightening stops traded
-// median for tail. This revision adds a portfolio-level brake instead:
-// when marked equity (cash plus open positions at curve price) falls
-// 0.15 SOL below starting capital, no new core entries open for the
-// rest of the window. Open positions keep their exits and top-ups and
-// the pace tier keeps running, so winner-riding and the guardrail are
-// untouched; only fresh core risk stops once the window has proven
-// hostile. Measured on the dev kit: dev PnL unchanged (the brake
-// never trips there), stress median -0.30 -> -0.16 and p10
-// -0.34 -> -0.18 against the counted incumbent.
+// median for tail. Losses in those blocks arrive in clusters, so this
+// revision prices the cluster: after 2 consecutive losing core round
+// trips, new core entries are sized at half (cap fraction and target
+// halved) until a winning core round trip restores full size; after 4
+// consecutive losers, quarter size. Entries still happen, so a late
+// winner is never missed outright, and open positions keep their
+// exits and top-ups. Only core round trips move the streak — pace
+// round trips are small, frequent, and loss-prone by design, and
+// counting them kept core size halved almost permanently (measured:
+// dev PnL collapsed to -0.09 because dev winners arrived during
+// pace-driven streaks). An equity circuit breaker variant was also
+// measured and passed the same gate, but paired block-by-block the
+// streak rule matched or beat it on every stress copy, so the streak
+// rule ships. Measured on the dev kit against the counted incumbent:
+// stress median -0.30 -> -0.08, p10 -0.34 -> -0.10, dev +0.910 SOL
+// with guardrails met.
 //
 // Determinism: slot numbers, trade counts, fills, and curve prices
 // only. No clock, no environment, no randomness. Candidates sort by
@@ -42,7 +49,6 @@ const ORDER_LIMIT = 15;
 const BUY_SLIPPAGE_BPS = 200;
 const COIN_EXPIRY_SLOTS = 3000;
 const CREATOR_DUMP_BLOCK = -0.05; // SOL of creator net selling blocks entry
-const BREAKER_DROP_SOL = 0.15; // equity drop from start that halts core entries
 
 interface ExitRules {
   stopLoss: number;
@@ -157,8 +163,11 @@ class SprintBot {
   live = new Set<string>();
   roundTripped = new Set<string>();
   firstSlot: number | null = null;
-  startEquity: number | null = null;
-  breakerTripped = false;
+  // Realized-PnL ledger from fills, per mint: remaining cost basis and
+  // tokens, the running PnL of the open round trip, and the lane that
+  // opened it. Only core round trips move the loss streak.
+  ledger = new Map<string, { cost: number; tokens: number; rtPnl: number; lane: Lane | null }>();
+  lossStreak = 0;
 
   trackFor(mint: string): CurveTrack {
     let t = this.tracks.get(mint);
@@ -169,25 +178,45 @@ class SprintBot {
     return t;
   }
 
-  // Marked equity in lamports: cash plus open positions valued at the
-  // latest curve price, the same basis the exit logic uses for
-  // position returns.
-  equityLamports(state: BotState): number {
-    let equity = Number(state.cash);
-    for (const [mint, holding] of state.positions) {
-      const t = this.tracks.get(mint);
-      if (t && t.price > 0) equity += Number(holding.token_amount) * t.price;
-    }
-    return equity;
+  sizeScale(): number {
+    if (this.lossStreak >= 4) return 0.25;
+    if (this.lossStreak >= 2) return 0.5;
+    return 1;
   }
 
-  updateBreaker(state: BotState): void {
-    if (this.startEquity === null) {
-      this.startEquity = Number(state.hello.capital.lamports);
+  absorbFills(batch: Batch): void {
+    for (const fill of batch.fills) {
+      if (fill.status !== 'filled') continue;
+      let led = this.ledger.get(fill.mint);
+      if (!led) {
+        led = { cost: 0, tokens: 0, rtPnl: 0, lane: null };
+        this.ledger.set(fill.mint, led);
+      }
+      const quote = Number(BigInt(fill.quote_lamports));
+      const tokens = Number(BigInt(fill.token_amount));
+      if (fill.side === 'buy') {
+        if (led.tokens <= 0) led.lane = this.tracks.get(fill.mint)?.lane ?? null;
+        led.cost += quote;
+        led.tokens += tokens;
+      } else if (led.tokens > 0) {
+        const sold = Math.min(tokens, led.tokens);
+        const costRemoved = led.cost * (sold / led.tokens);
+        led.rtPnl += quote - costRemoved;
+        led.cost -= costRemoved;
+        led.tokens -= sold;
+        if (led.tokens <= 0) {
+          // Round trip complete: core round trips move the streak.
+          if (led.lane === 'core') {
+            if (led.rtPnl < 0) this.lossStreak++;
+            else this.lossStreak = 0;
+          }
+          led.cost = 0;
+          led.tokens = 0;
+          led.rtPnl = 0;
+          led.lane = null;
+        }
+      }
     }
-    if (this.breakerTripped) return;
-    const drop = this.startEquity - this.equityLamports(state);
-    if (drop >= BREAKER_DROP_SOL * LAMPORTS) this.breakerTripped = true;
   }
 
   absorb(batch: Batch): void {
@@ -353,16 +382,17 @@ class SprintBot {
     paceCands.sort(order);
 
     for (const [score, mint] of coreCands) {
-      if (this.breakerTripped) break; // circuit breaker: no new core entries
       if (slotsFree <= 0 || orders.length >= ORDER_LIMIT) break;
       const t = this.tracks.get(mint)!;
       const cap = Number(state.maxBuyLamports(mint));
-      const fraction = score >= CORE_SCREEN.strongScore ? CORE_SCREEN.capFractionStrong : CORE_SCREEN.capFraction;
+      const scale = this.sizeScale();
+      const fraction =
+        (score >= CORE_SCREEN.strongScore ? CORE_SCREEN.capFractionStrong : CORE_SCREEN.capFraction) * scale;
       const amount = Math.floor(cap * fraction);
       if (amount < FEE_FLOOR) continue;
       if (state.freeCashLamports() < BigInt(amount) + CASH_BUFFER) continue;
       orders.push({ side: 'buy', mint, quote_lamports: BigInt(amount), max_slippage_bps: BUY_SLIPPAGE_BPS });
-      this.markOpen(t, 'core', amount, CORE_SCREEN.targetSol * LAMPORTS);
+      this.markOpen(t, 'core', amount, CORE_SCREEN.targetSol * LAMPORTS * scale);
       slotsFree--;
     }
 
@@ -388,7 +418,8 @@ class SprintBot {
 
     // Guarded top-up: core positions below target with live inflow and
     // price not above entry get topped toward the target. This is the
-    // winner-riding add; it runs whether or not the breaker tripped.
+    // winner-riding add; the target already carries the streak scale
+    // from entry time, so adds stay proportional to the entry size.
     for (const [mint, holding] of state.positions) {
       if (holding.token_amount <= 0n || orders.length >= ORDER_LIMIT) continue;
       const t = this.tracks.get(mint);
@@ -408,8 +439,8 @@ class SprintBot {
 
   onBatch(state: BotState, batch: Batch): OrderInput[] {
     if (this.firstSlot === null) this.firstSlot = batch.slot;
+    this.absorbFills(batch);
     this.absorb(batch);
-    this.updateBreaker(state);
     const orders: OrderInput[] = [];
 
     const pendingSells = new Set<string>();
