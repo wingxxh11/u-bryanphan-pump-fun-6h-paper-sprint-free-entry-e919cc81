@@ -27,7 +27,7 @@ cap, with a fee-aware minimum stake and a guarded top-up toward 0.5 SOL
 while inflow stays positive and price has not run past entry.
 
 Pace tier: looser shape (4–14 trades, 4+ buyers, flow above 0.6 SOL),
-0.05 SOL stakes, at most one concurrent while round-trip pace is
+0.04 SOL stakes, at most one concurrent while round-trip pace is
 healthy, widening only when pace falls behind schedule; stops opening
 once 24 round trips are banked ahead of pace.
 
@@ -41,7 +41,15 @@ trade-count hold limit, and a dead-curve exit.
   rejected; the stricter screens starved entries.
 - Cycle 2 (evidence-proven region): +1.036 SOL, 50 round trips, win
   rate 0.34, max drawdown 1.57%, fees 0.120 SOL, +0.904 SOL at 2x fees,
-  guardrails met, L1 regrade byte-identical.
+  guardrails met, L1 regrade byte-identical. Stress-6: median -0.31,
+  p10 -0.32, 5 of 6 copies lost money.
+- Cycle 3 (tighter pace exits, 0.04 SOL pace stake): +1.034 SOL, 50
+  round trips, win rate 0.34, max drawdown 1.47%, +0.903 SOL at 2x
+  fees. Stress-6: median -0.30, p10 -0.34, 4 of 6 lost; paired copies
+  vs cycle 2: wins 4, loses 1, ties 1 — adopted at no dev cost.
+  Against the proven prior-sprint reference on the same copies
+  (median -0.26, p10 -0.35, 4 of 6 lost, dev +0.890), cycle 3's tail
+  is reference-class while its dev score and 2x-fee PnL are higher.
 - Flow-score alternative family (single tier, score-proportional
   stakes): -0.935 SOL (178 round trips) and -0.711 SOL after tightening
   (146 round trips) — rejected; it overtrades and pays for it in fees.
